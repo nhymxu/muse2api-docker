@@ -1,0 +1,188 @@
+name: Build and publish muse2api image
+
+on:
+  schedule:
+    - cron: "17 */6 * * *"
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: "Upstream tag, branch or commit SHA (empty = newest vX.Y.Z tag)"
+        required: false
+        type: string
+      force:
+        description: "Rebuild even if the image tag already exists"
+        required: false
+        default: false
+        type: boolean
+  push:
+    branches: [main]
+    paths: [".github/workflows/docker-publish.yml"]
+
+permissions:
+  contents: read
+  packages: write
+
+concurrency:
+  group: docker-publish
+  cancel-in-progress: false
+
+env:
+  UPSTREAM: HadesDev99/muse2api
+
+jobs:
+  resolve:
+    runs-on: ubuntu-latest
+    outputs:
+      image: ${{ steps.meta.outputs.image }}
+      sha: ${{ steps.meta.outputs.sha }}
+      tags: ${{ steps.meta.outputs.tags }}
+      build: ${{ steps.meta.outputs.build }}
+    steps:
+      - uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Resolve upstream ref and image tags
+        id: meta
+        env:
+          INPUT_REF: ${{ inputs.ref }}
+          FORCE: ${{ inputs.force }}
+          EVENT: ${{ github.event_name }}
+        run: |
+          set -euo pipefail
+          repo="https://github.com/${UPSTREAM}.git"
+          image="ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/muse2api"
+
+          latest=$(git ls-remote --tags --refs "$repo" 'v*' \
+            | sed 's#.*refs/tags/##' \
+            | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' \
+            | sort -V | tail -n1)
+          ref="${INPUT_REF:-$latest}"
+
+          if [[ "$ref" =~ ^[0-9a-f]{40}$ ]]; then
+            sha="$ref"
+          else
+            # "^{}" is the commit behind an annotated tag and wins over the tag object
+            refs=$(git ls-remote "$repo" "refs/tags/$ref" "refs/tags/$ref^{}" "refs/heads/$ref")
+            sha=$(awk '/\^\{\}$/ {p=$1} !f {f=$1} END {print p ? p : f}' <<<"$refs")
+          fi
+          [[ -n "$sha" ]] || { echo "::error::ref '$ref' not found in $UPSTREAM"; exit 1; }
+
+          if [[ "$ref" =~ ^v([0-9]+)\.([0-9]+)\.([0-9]+)$ ]]; then
+            version="${ref#v}"
+            tags="$version"
+            # moving tags only follow the newest release, so rebuilding an old one cannot downgrade them
+            if [[ "$ref" == "$latest" ]]; then
+              tags="$tags ${BASH_REMATCH[1]}.${BASH_REMATCH[2]} latest"
+            fi
+          else
+            version="sha-${sha:0:7}"
+            tags="$version"
+          fi
+
+          build=true
+          if [[ "$EVENT" == "schedule" || "$FORCE" != "true" && "$EVENT" == "workflow_dispatch" ]]; then
+            if docker buildx imagetools inspect "$image:$version" >/dev/null 2>&1; then
+              build=false
+            fi
+          fi
+
+          {
+            echo "image=$image"
+            echo "sha=$sha"
+            echo "tags=$tags"
+            echo "build=$build"
+          } >>"$GITHUB_OUTPUT"
+          echo "\`$ref\` (\`${sha:0:7}\`) -> \`$image\`: $tags, build=$build" >>"$GITHUB_STEP_SUMMARY"
+
+  build:
+    needs: resolve
+    if: needs.resolve.outputs.build == 'true'
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-latest
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 90
+    steps:
+      - name: Checkout upstream
+        uses: actions/checkout@v7
+        with:
+          repository: ${{ env.UPSTREAM }}
+          ref: ${{ needs.resolve.outputs.sha }}
+          persist-credentials: false
+
+      - uses: docker/setup-buildx-action@v4
+
+      - uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build and push by digest
+        id: build
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          platforms: linux/${{ matrix.arch }}
+          build-args: BUILD_SHA=${{ needs.resolve.outputs.sha }}
+          labels: |
+            org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
+            org.opencontainers.image.revision=${{ needs.resolve.outputs.sha }}
+            org.opencontainers.image.licenses=MIT
+          outputs: type=image,name=${{ needs.resolve.outputs.image }},push-by-digest=true,name-canonical=true,push=true
+          cache-from: type=gha,scope=${{ matrix.arch }}
+          cache-to: type=gha,scope=${{ matrix.arch }},mode=max
+
+      - name: Export digest
+        env:
+          DIGEST: ${{ steps.build.outputs.digest }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/digests"
+          touch "$RUNNER_TEMP/digests/${DIGEST#sha256:}"
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: digest-${{ matrix.arch }}
+          path: ${{ runner.temp }}/digests/*
+          if-no-files-found: error
+          retention-days: 1
+
+  publish:
+    needs: [resolve, build]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          path: ${{ runner.temp }}/digests
+          pattern: digest-*
+          merge-multiple: true
+
+      - uses: docker/setup-buildx-action@v4
+
+      - uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Create multi-arch manifest
+        working-directory: ${{ runner.temp }}/digests
+        env:
+          IMAGE: ${{ needs.resolve.outputs.image }}
+          TAGS: ${{ needs.resolve.outputs.tags }}
+        run: |
+          set -euo pipefail
+          args=()
+          for tag in $TAGS; do args+=(-t "$IMAGE:$tag"); done
+          sources=()
+          for digest in *; do sources+=("$IMAGE@sha256:$digest"); done
+          docker buildx imagetools create "${args[@]}" "${sources[@]}"
+          docker buildx imagetools inspect "$IMAGE:${TAGS%% *}"
